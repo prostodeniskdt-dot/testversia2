@@ -13,7 +13,14 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import ValidationError
 
-from bot import LETTERS, Quiz, dispatcher, QUIZZES, Question, Screen, prepare, run
+from bot import TwoStep, grade, LETTERS, Quiz, dispatcher, QUIZZES, Question, Screen, prepare, run
+
+
+def quiz_answer(q, wrong=False):
+    key = (q.answer + int(wrong)) % 4
+    if isinstance(q, TwoStep):
+        return (q.yes != wrong, key)
+    return key
 
 
 class QuestionsTest(unittest.TestCase):
@@ -30,12 +37,15 @@ class QuestionsTest(unittest.TestCase):
     def test_answers(self):
         for i, quiz in enumerate(QUIZZES):
             self.assertEqual(len(quiz.questions), 15)
-            answers = tuple(q.answer for q in quiz.questions)
+            answers = tuple(quiz_answer(q) for q in quiz.questions)
             for j, q in enumerate(quiz.questions):
                 current = Screen(i, answers[:j])
                 self.check_html(current)
                 text, keyboard, actions = prepare(current)
                 self.assertIn(f"<b>{escape(q.text)}</b>", text)
+                if isinstance(q, TwoStep):
+                    self.check_two_step(current, q, answers)
+                    continue
                 for k, button in enumerate(keyboard.inline_keyboard[0]):
                     screen = actions[button.callback_data]
                     self.assertEqual(screen.answers, answers[:j] + (k,))
@@ -48,10 +58,54 @@ class QuestionsTest(unittest.TestCase):
                         if k != q.answer:
                             self.assertIn(escape(q.notes[LETTERS[k]]), response)
 
+    def check_two_step(self, current, q, answers):
+        j = len(current.answers)
+        first, rows = current.render()
+        self.assertEqual([label for label, _ in rows[0]], ["Да", "Нет"])
+        self.assertIsNone(current.image())
+        self.assertNotIn(q.why, first)
+        for decision, (_, step) in zip([True, False], rows[0]):
+            text = self.check_html(step)
+            self.assertEqual(step.answers, current.answers)
+            self.assertIsNone(step.image())
+            self.assertIn(escape(q.reason), text)
+            self.assertNotIn(q.why, text)
+            for mark in ("✅", "🟡", "❌"):
+                self.assertNotIn(mark, text)
+            self.assertEqual(len(step.render()[1][0]), 4)
+            for k, (_, feedback) in enumerate(step.render()[1][0]):
+                result = (decision, k)
+                self.assertEqual(feedback.answers, current.answers + (result,))
+                expected = "❌" if decision != q.yes else "✅" if k == q.answer else "🟡"
+                self.assertEqual(grade(q, result), expected)
+                done = feedback.answers + answers[j+1:]
+                review = Screen(current.quiz, done, "review", j)
+                for screen in (review, feedback):
+                    self.assertEqual(screen.image().name, q.comic)
+                    text = self.check_html(screen)
+                    for part in (expected, q.options[k], q.options[q.answer], q.why):
+                        self.assertIn(escape(part), text)
+                    if k != q.answer:
+                        self.assertIn(escape(q.notes[LETTERS[k]]), text)
+                summary = Screen(current.quiz, done, "summary", j - j % 5)
+                report, buttons = summary.render()
+                self.assertTrue(buttons[j % 5][0][0].startswith(expected))
+                self.assertIn("15 из 15" if expected == "✅" else "14 из 15", report)
+                if expected == "🟡":
+                    self.assertIn("обосновании — 1", report)
+                    self.assertIn("Ошибки в ответах — 0", report)
+                self.assertIsNone(feedback.render()[1][0][0][1].decision)
+
+    def test_distribution(self):
+        for quiz in QUIZZES:
+            kinds = [q.type for q in quiz.questions]
+            self.assertEqual({key:kinds.count(key) for key in set(kinds)},
+                             {"correct":8, "incorrect":2, "error":2, "two-step":3})
+
     def test_summary(self):
         for i, quiz in enumerate(QUIZZES):
             for wrong in (True, False):
-                answers = tuple((q.answer + wrong) % 4 for q in quiz.questions)
+                answers = tuple(quiz_answer(q, wrong) for q in quiz.questions)
                 screen = Screen(i, answers, "summary")
                 for start in range(0, 15, 5):
                     self.check_html(screen)
@@ -172,9 +226,19 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
             text, rows = await self.interact(menu[i][0])
             for j, q in enumerate(quiz.questions):
                 self.assertIn(escape(q.text), text)
+                if isinstance(q, TwoStep):
+                    before = len(self.photos)
+                    initial = rows[0][int(not q.yes)]
+                    text, rows = await self.interact(initial)
+                    self.assertIn("Шаг 2", text)
+                    self.assertEqual(len(self.photos), before)
+                    self.assertIn("устарела", (await self.interact(initial))[0])
                 choice = rows[0][(q.answer + int(j == 0)) % 4]
                 text, rows = await self.interact(choice)
                 self.assertIn(escape(q.why), text)
+                if isinstance(q, TwoStep):
+                    self.assertEqual(self.photos[-1], q.comic)
+                    self.assertIn("Оба ответа верны", text)
                 self.assertIn("устарела", (await self.interact(choice))[0])
                 text, rows = await self.interact(rows[0][0])
             n = len(quiz.questions)
@@ -204,6 +268,22 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("pulp.jpg", self.photos)
         self.assertIn(QUIZZES[1].questions[1].text, text)
         self.assertEqual(len(rows[0]), 4)
+
+    async def test_comic_fallback(self):
+        self.reject_photo = True
+        self.task = asyncio.create_task(run(self.bot, self.dp))
+        _, menu = await self.interact()
+        _, rows = await self.interact(menu[1][0])
+        for _ in range(2):
+            _, rows = await self.interact(rows[0][0])
+            _, rows = await self.interact(rows[0][0])
+        q = QUIZZES[1].questions[2]
+        _, rows = await self.interact(rows[0][int(not q.yes)])
+        text, rows = await self.interact(rows[0][(q.answer + 1) % 4])
+        self.assertIn(q.comic, self.photos)
+        self.assertIn("🟡", text)
+        self.assertIn(escape(q.why), text)
+        self.assertIn("4 из 15", (await self.interact(rows[0][0]))[0])
 
     async def test_webhook_protected(self):
         self.webhook = "https://example.org/hook"

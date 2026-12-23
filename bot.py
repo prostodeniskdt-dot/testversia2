@@ -16,6 +16,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
+ImageName = Annotated[str, Field(pattern=r"^[a-z0-9_-]+[.]jpg$")]
 Text = Annotated[str, Field(min_length=1, max_length=400)]
 LABELS = {
     "correct": "Выбери верный ответ",
@@ -25,12 +26,11 @@ LABELS = {
 LETTERS = "АБВГ"
 
 
-class Question(BaseModel):
+class BaseQuestion(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
-    type: Literal["correct", "incorrect", "error"]
     topic: str = Field(default="", max_length=32)
     scene: Text | None = None
-    photo: str | None = Field(default=None, pattern=r"^[a-z0-9_-]+[.]jpg$")
+    photo: ImageName | None = None
     text: Text
     options: list[Text] = Field(min_length=4, max_length=4)
     answer: int = Field(ge=0, le=3)
@@ -51,11 +51,26 @@ class Question(BaseModel):
         return options
 
 
+class Question(BaseQuestion):
+    type: Literal["correct", "incorrect", "error"]
+
+
+class TwoStep(BaseQuestion):
+    type: Literal["two-step"]
+    yes: bool
+    reason: Text
+    comic: ImageName
+
+
+Item = Annotated[Question | TwoStep, Field(discriminator="type")]
+Answer = int | tuple[bool, int]
+
+
 class Quiz(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     icon: str = Field(default="📖", max_length=4)
     title: str = Field(min_length=1, max_length=40)
-    questions: list[Question] = Field(min_length=15, max_length=15)
+    questions: list[Item] = Field(min_length=15, max_length=15)
 
 
 QUIZZES = TypeAdapter(Annotated[list[Quiz], Field(min_length=1, max_length=20)]).validate_json(
@@ -71,7 +86,44 @@ def prompt(q):
     return f"{intro}<b>{escape(q.text)}</b>"
 
 
+def grade(q: Item, answer: Answer) -> str:
+    if isinstance(q, TwoStep):
+        decision, reason = answer
+        if decision != q.yes:
+            return "❌"
+        return "✅" if reason == q.answer else "🟡"
+    return "✅" if answer == q.answer else "❌"
+
+
+def yes_no(value):
+    return "Да" if value else "Нет"
+
+
+def two_step_feedback(q: TwoStep, answer: tuple[bool, int]):
+    decision, reason = answer
+    verdict = {
+        "✅": "✅ Оба ответа верны",
+        "🟡": "🟡 Вывод верный, причина другая",
+        "❌": "❌ Ошибка в первом ответе",
+    }[grade(q, answer)]
+    lines = [f"<b>{verdict}</b>", f"Твой ответ — <b>{yes_no(decision)}</b>"]
+    if decision != q.yes:
+        lines[-1] += f" · Верный — <b>{yes_no(q.yes)}</b>"
+    lines.append(f"<b>Твоё обоснование</b>\n{escape(q.options[reason])}")
+    if reason != q.answer:
+        note = q.notes.get(LETTERS[reason])
+        if note:
+            lines.append(f"<i>{escape(note)}</i>")
+        lines.append(f"<b>Верное обоснование</b>\n{escape(q.options[q.answer])}")
+    elif decision != q.yes:
+        lines.append("<i>Обоснование выбрано верно.</i>")
+    lines.append(f"<blockquote>{escape(q.why)}</blockquote>")
+    return "\n\n".join(lines)
+
+
 def explanation(q, choice):
+    if isinstance(q, TwoStep):
+        return two_step_feedback(q, choice)
     key = LETTERS[q.answer]
     correct = f"<b>{key}</b> · {escape(q.options[q.answer])}"
     if choice == q.answer:
@@ -91,15 +143,21 @@ def explanation(q, choice):
 @dataclass(frozen=True)
 class Screen:
     quiz: int | None = None
-    answers: tuple[int, ...] = ()
+    answers: tuple[Answer, ...] = ()
     view: Literal["question", "feedback", "summary", "review"] = "question"
     index: int = 0  # номер вопроса в разборе или начало страницы итогов
 
+    decision: bool | None = None  # Ответ первого шага до выбора обоснования
+
     def image(self):
-        if self.quiz is None or self.view not in ("question", "review"):
+        if self.quiz is None or self.view == "summary":
             return None
-        index = self.index if self.view == "review" else len(self.answers)
-        filename = QUIZZES[self.quiz].questions[index].photo
+        index = self.index if self.view == "review" else len(self.answers) - int(self.view == "feedback")
+        q = QUIZZES[self.quiz].questions[index]
+        if isinstance(q, TwoStep) and self.view in ("feedback", "review"):
+            filename = q.comic
+        else:
+            filename = q.photo if self.view != "feedback" else None
         return Path(__file__).with_name("images") / filename if filename else None
 
     def render(self):
@@ -107,7 +165,7 @@ class Screen:
             rows = [[(f"{q.icon}  {q.title}  ·  {len(q.questions)}", Screen(i))]
                     for i, q in enumerate(QUIZZES)]
             return ("📖 <b>Жидкий интеллект</b>\n<i>По книге Дэйва Арнольда</i>\n\n"
-                    "В каждом тесте <b>15 вопросов</b>. Выбери тему и нажми на букву ответа.\n\n"
+                    "В каждом тесте <b>15 вопросов</b>. В трёх из них нужно сначала ответить «Да» или «Нет», а потом выбрать причину.\n\n"
                     "После ответа увидишь объяснение, а в конце сможешь разобрать весь тест.", rows)
 
         quiz = QUIZZES[self.quiz]
@@ -137,26 +195,40 @@ class Screen:
             return text, [[action], menu]
 
         q = quiz.questions[done]
-        options = "\n\n".join(f"<b>{letter}</b>  {escape(opt)}"
-                              for letter, opt in zip(LETTERS, q.options))
-        text = (f"{title}  ·  <i>{done + 1} из {size}</i>\n"
-                f"<i>{LABELS[q.type]}</i>\n\n{prompt(q)}\n\n{options}")
-        buttons = [(letter, replace(self, answers=self.answers + (i,), view="feedback"))
-                   for i, letter in enumerate(LETTERS)]
+        header = f"{title}  ·  <i>{done + 1} из {size}</i>"
+        if isinstance(q, TwoStep):
+            if self.decision is None:
+                text = f"{header}\n<i>Шаг 1 из 2 · Ответ</i>\n\n{prompt(q)}"
+                buttons = [(yes_no(v), replace(self, decision=v)) for v in (True, False)]
+                return text, [buttons, menu]
+            text = (f"{header}\n<i>Шаг 2 из 2 · Обоснование</i>\n\n{prompt(q)}"
+                    f"\nТвой ответ — <b>{yes_no(self.decision)}</b>\n\n<b>{escape(q.reason)}</b>")
+        else:
+            text = f"{header}\n<i>{LABELS[q.type]}</i>\n\n{prompt(q)}"
+
+        buttons = []
+        for i, (letter, option) in enumerate(zip(LETTERS, q.options)):
+            text += f"\n\n<b>{letter}</b>  {escape(option)}"
+            answer = i if self.decision is None else (self.decision, i)
+            buttons.append((letter, replace(self, answers=self.answers + (answer,),
+                                            view="feedback", decision=None)))
         return text, [buttons, menu]
 
     def summary(self, quiz, title, menu):
         size = len(quiz.questions)
-        hits = [q.answer == a for q, a in zip(quiz.questions, self.answers, strict=True)]
-        right = sum(hits)
-        result = "Всё верно!" if right == size else f"Ошибок — {size - right}"
+        marks = [grade(q, a) for q, a in zip(quiz.questions, self.answers, strict=True)]
+        right = marks.count("✅")
+        result = "Всё верно!" if right == size else (
+            f"🟡 Ошибка только в обосновании — {marks.count('🟡')}\n"
+            f"❌ Ошибки в ответах — {marks.count('❌')}"
+        )
         start = self.index
         text = (f"{title}\n\n<b>Верных ответов — {right} из {size}</b>\n{result}\n\n"
                 f"<b>Разбор</b>  ·  <i>Вопросы {start + 1}–{min(start + PAGE_SIZE, size)}</i>\n"
                 "<i>Нажми на тему, чтобы увидеть свой ответ и объяснение.</i>")
         rows = []
         for i in range(start, min(start + PAGE_SIZE, size)):
-            mark = "✅" if hits[i] else "❌"
+            mark = marks[i]
             topic = quiz.questions[i].topic or f"Вопрос {i + 1}"
             rows.append([(f"{mark}  {i + 1}. {topic}", replace(self, view="review", index=i))])
         nav = [(label, replace(self, index=j)) for label, j in
