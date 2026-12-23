@@ -1,18 +1,20 @@
-"""Два коротких теста в личном чате Telegram. Хранилище не требуется."""
+"""Тесты в личном чате Telegram. Хранилище не требуется."""
 import asyncio
-import json
 import logging
 import os
 import secrets
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass, replace
+from html import escape
 from pathlib import Path
 from typing import Annotated, Literal
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 Text = Annotated[str, Field(min_length=1, max_length=400)]
 LABELS = {
@@ -26,10 +28,20 @@ LETTERS = "АБВГ"
 class Question(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
     type: Literal["correct", "incorrect", "error"]
+    topic: str = Field(default="", max_length=32)
+    scene: Text | None = None
+    photo: str | None = Field(default=None, pattern=r"^[a-z0-9_-]+[.]jpg$")
     text: Text
     options: list[Text] = Field(min_length=4, max_length=4)
     answer: int = Field(ge=0, le=3)
     why: Text
+    notes: dict[str, Text] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_notes(self):
+        if not self.notes.keys() <= set(LETTERS) - {LETTERS[self.answer]}:
+            raise ValueError("Для пояснений нужны русские буквы неверных вариантов")
+        return self
 
     @field_validator("options")
     @classmethod
@@ -41,8 +53,9 @@ class Question(BaseModel):
 
 class Quiz(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    icon: str = Field(default="📖", max_length=4)
     title: str = Field(min_length=1, max_length=40)
-    questions: list[Question] = Field(min_length=1, max_length=50)
+    questions: list[Question] = Field(min_length=15, max_length=15)
 
 
 QUIZZES = TypeAdapter(Annotated[list[Quiz], Field(min_length=1, max_length=20)]).validate_json(
@@ -50,42 +63,107 @@ QUIZZES = TypeAdapter(Annotated[list[Quiz], Field(min_length=1, max_length=20)])
 )
 
 
+PAGE_SIZE = 5
+
+
+def prompt(q):
+    intro = f"{escape(q.scene)}\n\n" if q.scene else ""
+    return f"{intro}<b>{escape(q.text)}</b>"
+
+
+def explanation(q, choice):
+    key = LETTERS[q.answer]
+    correct = f"<b>{key}</b> · {escape(q.options[q.answer])}"
+    if choice == q.answer:
+        verdict = "Верно" if q.type == "correct" else "Ошибка найдена"
+        lines = [f"✅ <b>{verdict}</b>\n{correct}"]
+    else:
+        letter = LETTERS[choice]
+        lines = [f"❌ <b>Твой ответ</b>\n<b>{letter}</b> · {escape(q.options[choice])}"]
+        if letter in q.notes:
+            lines.append(f"<i>{escape(q.notes[letter])}</i>")
+        label = "Верный ответ" if q.type == "correct" else "Ошибка здесь"
+        lines.append(f"✅ <b>{label}</b>\n{correct}")
+    lines.append(f"<blockquote>{escape(q.why)}</blockquote>")
+    return "\n\n".join(lines)
+
+
 @dataclass(frozen=True)
 class Screen:
     quiz: int | None = None
-    index: int = 0
-    chosen: int | None = None
-    right: int = 0
+    answers: tuple[int, ...] = ()
+    view: Literal["question", "feedback", "summary", "review"] = "question"
+    index: int = 0  # номер вопроса в разборе или начало страницы итогов
+
+    def image(self):
+        if self.quiz is None or self.view not in ("question", "review"):
+            return None
+        index = self.index if self.view == "review" else len(self.answers)
+        filename = QUIZZES[self.quiz].questions[index].photo
+        return Path(__file__).with_name("images") / filename if filename else None
 
     def render(self):
         if self.quiz is None:
-            rows = [[(f"{q.title} · {len(q.questions)}", Screen(i))]
+            rows = [[(f"{q.icon}  {q.title}  ·  {len(q.questions)}", Screen(i))]
                     for i, q in enumerate(QUIZZES)]
-            return ("📖 Жидкий интеллект · Дэйв Арнольд\n\n"
-                    "Выбери тест. После каждого ответа будет короткий разбор.", rows)
+            return ("📖 <b>Жидкий интеллект</b>\n<i>По книге Дэйва Арнольда</i>\n\n"
+                    "В каждом тесте <b>15 вопросов</b>. Выбери тему и нажми на букву ответа.\n\n"
+                    "После ответа увидишь объяснение, а в конце сможешь разобрать весь тест.", rows)
 
         quiz = QUIZZES[self.quiz]
-        q = quiz.questions[self.index]
         size = len(quiz.questions)
-        title = f"{quiz.title}  ·  {self.index + 1}/{size}"
+        title = f"{escape(quiz.icon)} <b>{escape(quiz.title)}</b>"
         menu = [("К тестам", Screen())]
-        if self.chosen is None:
-            options = "\n\n".join(f"{letter}. {opt}" for letter, opt in zip(LETTERS, q.options))
-            text = f"{title}\n{LABELS[q.type]}\n\n{q.text}\n\n{options}"
-            buttons = [(letter, replace(self, chosen=i, right=self.right + int(i == q.answer)))
-                       for i, letter in enumerate(LETTERS)]
-            return text, [buttons, menu]
+        if self.view == "summary":
+            return self.summary(quiz, title, menu)
 
-        verdict = "✅ Верно!" if self.chosen == q.answer else "❌ Есть ошибка"
-        text = (f"{title}\n{verdict}  ·  Твой выбор — {LETTERS[self.chosen]}\n\n"
-                f"{q.text}\n\n{LABELS[q.type]} → {LETTERS[q.answer]}. {q.options[q.answer]}"
-                f"\n\n{q.why}")
-        if self.index + 1 == size:
-            text += f"\n\nТест завершён. Верных ответов — {self.right} из {size}."
-            action = ("Пройти ещё раз", Screen(self.quiz))
-        else:
-            action = ("Дальше →", replace(self, index=self.index + 1, chosen=None))
-        return text, [[action], menu]
+        if self.view == "review":
+            i = self.index
+            q = quiz.questions[i]
+            text = (f"{title}  ·  <i>Разбор {i + 1}/{size}</i>\n\n"
+                    f"{prompt(q)}\n\n{explanation(q, self.answers[i])}")
+            nav = [(label, replace(self, index=j))
+                   for label, j in (("← Назад", i - 1), ("Дальше →", i + 1)) if 0 <= j < size]
+            back = replace(self, view="summary", index=i - i % PAGE_SIZE)
+            return text, ([nav] if nav else []) + [[("К итогам", back)]]
+
+        done = len(self.answers)
+        if self.view == "feedback":
+            q = quiz.questions[done - 1]
+            text = (f"{title}  ·  <i>{done} из {size}</i>\n\n"
+                    f"{explanation(q, self.answers[-1])}")
+            action = ("Итоги и разбор →", replace(self, view="summary")) if done == size else (
+                "Дальше →", replace(self, view="question"))
+            return text, [[action], menu]
+
+        q = quiz.questions[done]
+        options = "\n\n".join(f"<b>{letter}</b>  {escape(opt)}"
+                              for letter, opt in zip(LETTERS, q.options))
+        text = (f"{title}  ·  <i>{done + 1} из {size}</i>\n"
+                f"<i>{LABELS[q.type]}</i>\n\n{prompt(q)}\n\n{options}")
+        buttons = [(letter, replace(self, answers=self.answers + (i,), view="feedback"))
+                   for i, letter in enumerate(LETTERS)]
+        return text, [buttons, menu]
+
+    def summary(self, quiz, title, menu):
+        size = len(quiz.questions)
+        hits = [q.answer == a for q, a in zip(quiz.questions, self.answers, strict=True)]
+        right = sum(hits)
+        result = "Всё верно!" if right == size else f"Ошибок — {size - right}"
+        start = self.index
+        text = (f"{title}\n\n<b>Верных ответов — {right} из {size}</b>\n{result}\n\n"
+                f"<b>Разбор</b>  ·  <i>Вопросы {start + 1}–{min(start + PAGE_SIZE, size)}</i>\n"
+                "<i>Нажми на тему, чтобы увидеть свой ответ и объяснение.</i>")
+        rows = []
+        for i in range(start, min(start + PAGE_SIZE, size)):
+            mark = "✅" if hits[i] else "❌"
+            topic = quiz.questions[i].topic or f"Вопрос {i + 1}"
+            rows.append([(f"{mark}  {i + 1}. {topic}", replace(self, view="review", index=i))])
+        nav = [(label, replace(self, index=j)) for label, j in
+               (("← Назад", start - PAGE_SIZE), ("Далее →", start + PAGE_SIZE)) if 0 <= j < size]
+        if nav:
+            rows.append(nav)
+        return text, rows + [[("Пройти ещё раз", Screen(self.quiz))], menu]
 
 
 def prepare(screen):
@@ -103,6 +181,28 @@ def prepare(screen):
     return text, InlineKeyboardMarkup(inline_keyboard=keyboard), actions
 
 
+async def show(message: Message, screen: Screen):
+    text, keyboard, actions = prepare(screen)
+    kwargs = dict(parse_mode=ParseMode.HTML, reply_markup=keyboard)
+    photo = screen.image()
+    # Все условия самодостаточны, даже если Telegram не примет картинку.
+    sent = None
+    if photo and photo.is_file() and len(text.encode("utf-16-le")) // 2 <= 1024:
+        with suppress(TelegramBadRequest):
+            sent = await message.answer_photo(
+                FSInputFile(photo), caption=text, disable_notification=True, **kwargs
+            )
+    if sent is None and not message.photo:
+        await message.edit_text(text, **kwargs)
+        return message.message_id, actions
+    # В Telegram нельзя превратить фотографию обратно в обычный текст.
+    if sent is None:
+        sent = await message.answer(text, disable_notification=True, **kwargs)
+    with suppress(TelegramBadRequest):
+        await message.delete()
+    return sent.message_id, actions
+
+
 def dispatcher():
     dp = Dispatcher()
     active = OrderedDict()
@@ -110,7 +210,7 @@ def dispatcher():
     @dp.message(F.chat.type == "private", F.text)
     async def start(message: Message):
         text, keyboard, actions = prepare(Screen())
-        sent = await message.answer(text, reply_markup=keyboard)
+        sent = await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         active[message.chat.id] = (sent.message_id, actions)
         active.move_to_end(message.chat.id)
         if len(active) > 5000:
@@ -129,9 +229,7 @@ def dispatcher():
             await query.answer()
         except TelegramBadRequest:
             return  # Telegram уже закрыл старый запрос
-        text, keyboard, next_actions = prepare(actions[query.data])
-        await message.edit_text(text, reply_markup=keyboard)
-        active[uid] = (mid, next_actions)
+        active[uid] = await show(message, actions[query.data])
         active.move_to_end(uid)
 
     return dp

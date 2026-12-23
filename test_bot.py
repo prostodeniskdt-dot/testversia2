@@ -2,6 +2,9 @@
 import asyncio
 import json
 import unittest
+from html import escape
+from xml.etree import ElementTree as ET
+from unittest.mock import patch
 
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -10,25 +13,69 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import ValidationError
 
-from bot import dispatcher, QUIZZES, Question, Screen, prepare, run
+from bot import LETTERS, Quiz, dispatcher, QUIZZES, Question, Screen, prepare, run
 
 
 class QuestionsTest(unittest.TestCase):
+    def check_html(self, screen):
+        text = screen.render()[0]
+        root = ET.fromstring(f"<root>{text}</root>")
+        self.assertTrue(all(tag.tag in ("root", "i", "b", "blockquote") for tag in root.iter()))
+        self.assertLessEqual(len("".join(root.itertext()).encode("utf-16-le")) // 2, 4096)
+        if screen.image():
+            self.assertTrue(screen.image().is_file())
+            self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 1024)
+        return text
+
     def test_answers(self):
         for i, quiz in enumerate(QUIZZES):
+            self.assertEqual(len(quiz.questions), 15)
+            answers = tuple(q.answer for q in quiz.questions)
             for j, q in enumerate(quiz.questions):
-                text, keyboard, actions = prepare(Screen(i, j))
-                self.assertLess(len(text), 4096)
+                current = Screen(i, answers[:j])
+                self.check_html(current)
+                text, keyboard, actions = prepare(current)
+                self.assertIn(f"<b>{escape(q.text)}</b>", text)
                 for k, button in enumerate(keyboard.inline_keyboard[0]):
                     screen = actions[button.callback_data]
-                    self.assertEqual(screen.right, int(k == q.answer))
-                    feedback = screen.render()[0]
-                    self.assertIn(q.why, feedback)
-                    self.assertLess(len(feedback), 4096)
+                    self.assertEqual(screen.answers, answers[:j] + (k,))
+                    feedback = self.check_html(screen)
+                    review = self.check_html(Screen(i, screen.answers + answers[j+1:], "review", j))
+                    for response in (feedback, review):
+                        self.assertIn(escape(q.why), response)
+                        self.assertIn(escape(q.options[k]), response)
+                        self.assertIn(escape(q.options[q.answer]), response)
+                        if k != q.answer:
+                            self.assertIn(escape(q.notes[LETTERS[k]]), response)
+
+    def test_summary(self):
+        for i, quiz in enumerate(QUIZZES):
+            for wrong in (True, False):
+                answers = tuple((q.answer + wrong) % 4 for q in quiz.questions)
+                screen = Screen(i, answers, "summary")
+                for start in range(0, 15, 5):
+                    self.check_html(screen)
+                    text, rows = screen.render()
+                    self.assertIn("0 из 15" if wrong else "15 из 15", text)
+                    for index, row in enumerate(rows[:5], start):
+                        label, review = row[0]
+                        self.assertTrue(label.startswith("❌" if wrong else "✅"))
+                        self.assertEqual(review.index, index)
+                        self.assertEqual(review.render()[1][-1][0][1], screen)
+                    self.assertEqual(rows[-2][0][1], Screen(i))
+                    if start < 10:
+                        screen = rows[5][-1][1]
+
+    def test_escape(self):
+        q = QUIZZES[0].questions[0]
+        with patch.object(q, "text", "A < B & C > D"):
+            self.assertIn("A &lt; B &amp; C &gt; D", self.check_html(Screen(0)))
 
     def test_validation(self):
         data = QUIZZES[0].questions[0].model_dump()
-        for change in (dict(answer=4), dict(options=["X"] * 4), dict(type="other")):
+        with self.assertRaises(ValidationError):
+            Quiz(title="Short", questions=[QUIZZES[0].questions[0]])
+        for change in (dict(photo="../file.jpg"), dict(answer=4), dict(options=["X"] * 4), dict(type="other")):
             with self.assertRaises(ValidationError):
                 Question.model_validate(data | change)
 
@@ -39,6 +86,9 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
         self.outgoing = asyncio.Queue()
         self.offset = 0
         self.webhook = ""
+        self.messages = {}
+        self.photos = []
+        self.reject_photo = False
         self.dp = dispatcher()
         app = web.Application()
         app.router.add_post("/{token}/{method}", self.api)
@@ -77,11 +127,28 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
             if data.get("text"):
                 await self.outgoing.put((data["text"], []))
             result = True
+        elif method == "deleteMessage":
+            result = True
         else:
-            assert method in ("sendMessage", "editMessageText")
+            assert method in ("sendMessage", "editMessageText", "sendPhoto")
+            assert data["parse_mode"] == "HTML"
+            uid = int(data["chat_id"])
+            result = self.message(uid)
+            if method == "editMessageText":
+                assert not self.messages[uid].get("photo")
+                result["message_id"] = int(data["message_id"])
+            else:
+                result["message_id"] += self.offset
+            if method == "sendPhoto":
+                photo = data[data["photo"].removeprefix("attach://")]
+                self.photos.append(photo.filename)
+                if self.reject_photo:
+                    return web.json_response({"ok": False, "error_code": 400,
+                                              "description": "Bad Request: invalid photo"}, status=400)
+                result["photo"] = [{"file_id":"x", "file_unique_id":"y", "width":300, "height":200}]
+            self.messages[uid] = result
             rows = json.loads(data["reply_markup"])["inline_keyboard"]
-            await self.outgoing.put((data["text"], rows))
-            result = self.message(int(data["chat_id"])) | {"text": data["text"]}
+            await self.outgoing.put((data.get("caption") or data["text"], rows))
         return web.json_response({"ok": True, "result": result})
 
     async def interact(self, button=None, uid=42):
@@ -91,7 +158,7 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
             event = {"message": self.message(uid) | {"from": user, "text": "/start"}}
         else:
             event = {"callback_query": {"id": str(self.offset), "from": user,
-                     "message": self.message(uid), "chat_instance": str(uid),
+                     "message": self.messages[uid], "chat_instance": str(uid),
                      "data": button["callback_data"]}}
         await self.incoming.put({"update_id": self.offset, **event})
         return await asyncio.wait_for(self.outgoing.get(), timeout=5)
@@ -104,20 +171,39 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
         for i, quiz in enumerate(QUIZZES):
             text, rows = await self.interact(menu[i][0])
             for j, q in enumerate(quiz.questions):
-                self.assertIn(q.text, text)
+                self.assertIn(escape(q.text), text)
                 choice = rows[0][(q.answer + int(j == 0)) % 4]
                 text, rows = await self.interact(choice)
-                self.assertIn(q.why, text)
+                self.assertIn(escape(q.why), text)
                 self.assertIn("устарела", (await self.interact(choice))[0])
-                if j + 1 < len(quiz.questions):
-                    text, rows = await self.interact(rows[0][0])
+                text, rows = await self.interact(rows[0][0])
             n = len(quiz.questions)
             self.assertIn(f"{n - 1} из {n}", text)
             text, rows = await self.interact(rows[0][0])
-            self.assertIn(quiz.questions[0].text, text)
+            self.assertIn("Твой ответ", text)
+            text, rows = await self.interact(rows[0][-1])
+            self.assertIn(escape(quiz.questions[1].why), text)
+            text, rows = await self.interact(rows[-1][0])
+            text, rows = await self.interact(rows[5][-1])
+            self.assertIn(quiz.questions[5].topic, rows[0][0]["text"])
+            text, rows = await self.interact(rows[-2][0])
+            self.assertIn(escape(quiz.questions[0].text), text)
             _, menu = await self.interact(rows[-1][0])
+        self.assertIn("ice.jpg", self.photos)
+        self.assertIn("pulp.jpg", self.photos)
         self.assertIn(QUIZZES[0].title, (await self.interact(other[0][0], uid=84))[0])
         self.assertIn("устарела", (await self.interact({"callback_data": "expired"}))[0])
+
+    async def test_photo_fallback(self):
+        self.reject_photo = True
+        self.task = asyncio.create_task(run(self.bot, self.dp))
+        _, menu = await self.interact()
+        _, rows = await self.interact(menu[1][0])
+        _, rows = await self.interact(rows[0][0])
+        text, rows = await self.interact(rows[0][0])
+        self.assertIn("pulp.jpg", self.photos)
+        self.assertIn(QUIZZES[1].questions[1].text, text)
+        self.assertEqual(len(rows[0]), 4)
 
     async def test_webhook_protected(self):
         self.webhook = "https://example.org/hook"
