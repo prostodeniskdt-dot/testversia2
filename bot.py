@@ -68,6 +68,9 @@ Answer = int | tuple[bool, int]
 
 class Quiz(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    section: str = Field(min_length=1, max_length=40)
+    book: str = Field(min_length=1, max_length=48)
+    author: str = Field(min_length=1, max_length=80)
     icon: str = Field(default="📖", max_length=4)
     title: str = Field(min_length=1, max_length=40)
     questions: list[Item] = Field(min_length=15, max_length=15)
@@ -141,8 +144,38 @@ def explanation(q, choice):
 
 
 @dataclass(frozen=True)
+class Catalog:
+    section: str | None = None
+    book: str | None = None
+
+    def image(self):
+        return None
+
+    def render(self):
+        if self.section is None:
+            sections = dict.fromkeys(q.section for q in QUIZZES)
+            rows = [[(name, Catalog(name))] for name in sections]
+            return "📚 <b>Тесты по книгам</b>\n\nВыбери раздел.", rows
+
+        quizzes = [(i, q) for i, q in enumerate(QUIZZES) if q.section == self.section]
+        if self.book is None:
+            books = dict.fromkeys(q.book for _, q in quizzes)
+            rows = [[(name, Catalog(self.section, name))] for name in books]
+            rows.append([("← К разделам", Catalog())])
+            return f"<b>{escape(self.section)}</b>\n\nВыбери книгу.", rows
+
+        tests = [(i, q) for i, q in quizzes if q.book == self.book]
+        author = tests[0][1].author
+        rows = [[(f"{q.icon}  {q.title}", Screen(i))] for i, q in tests]
+        rows.append([("← К книгам", Catalog(self.section))])
+        return (f"📖 <b>{escape(self.book)}</b>\n<i>{escape(author)}</i>\n\n"
+                "В каждом тесте <b>15 вопросов</b>. После каждого ответа увидишь объяснение. "
+                "В конце можно вернуться к любому вопросу.\n\n<b>Выбери тест</b>", rows)
+
+
+@dataclass(frozen=True)
 class Screen:
-    quiz: int | None = None
+    quiz: int
     answers: tuple[Answer, ...] = ()
     view: Literal["question", "feedback", "summary", "review"] = "question"
     index: int = 0  # номер вопроса в разборе или начало страницы итогов
@@ -150,7 +183,7 @@ class Screen:
     decision: bool | None = None  # Ответ первого шага до выбора обоснования
 
     def image(self):
-        if self.quiz is None or self.view == "summary":
+        if self.view == "summary":
             return None
         index = self.index if self.view == "review" else len(self.answers) - int(self.view == "feedback")
         q = QUIZZES[self.quiz].questions[index]
@@ -161,17 +194,10 @@ class Screen:
         return Path(__file__).with_name("images") / filename if filename else None
 
     def render(self):
-        if self.quiz is None:
-            rows = [[(f"{q.icon}  {q.title}  ·  {len(q.questions)}", Screen(i))]
-                    for i, q in enumerate(QUIZZES)]
-            return ("📖 <b>Жидкий интеллект</b>\n<i>По книге Дэйва Арнольда</i>\n\n"
-                    "В каждом тесте <b>15 вопросов</b>. В трёх из них нужно сначала ответить «Да» или «Нет», а потом выбрать причину.\n\n"
-                    "После ответа увидишь объяснение, а в конце сможешь разобрать весь тест.", rows)
-
         quiz = QUIZZES[self.quiz]
         size = len(quiz.questions)
         title = f"{escape(quiz.icon)} <b>{escape(quiz.title)}</b>"
-        menu = [("К тестам", Screen())]
+        menu = [("К тестам", Catalog(quiz.section, quiz.book))]
         if self.view == "summary":
             return self.summary(quiz, title, menu)
 
@@ -253,7 +279,7 @@ def prepare(screen):
     return text, InlineKeyboardMarkup(inline_keyboard=keyboard), actions
 
 
-async def show(message: Message, screen: Screen):
+async def show(message: Message, screen: Screen | Catalog):
     text, keyboard, actions = prepare(screen)
     kwargs = dict(parse_mode=ParseMode.HTML, reply_markup=keyboard)
     photo = screen.image()
@@ -281,7 +307,7 @@ def dispatcher():
 
     @dp.message(F.chat.type == "private", F.text)
     async def start(message: Message):
-        text, keyboard, actions = prepare(Screen())
+        text, keyboard, actions = prepare(Catalog())
         sent = await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         active[message.chat.id] = (sent.message_id, actions)
         active.move_to_end(message.chat.id)

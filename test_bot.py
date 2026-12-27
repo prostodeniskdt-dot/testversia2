@@ -13,7 +13,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import ValidationError
 
-from bot import TwoStep, grade, LETTERS, Quiz, dispatcher, QUIZZES, Question, Screen, prepare, run
+from bot import Catalog, TwoStep, grade, LETTERS, Quiz, dispatcher, QUIZZES, Question, Screen, prepare, run
 
 
 def quiz_answer(q, wrong=False):
@@ -33,6 +33,24 @@ class QuestionsTest(unittest.TestCase):
             self.assertTrue(screen.image().is_file())
             self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 1024)
         return text
+
+    def test_catalog_filters(self):
+        first = QUIZZES[0]
+        second = first.model_copy(update={"section": "A & B"})
+        third = first.model_copy(update={"book": "A < B"})
+        with patch("bot.QUIZZES", [first, second, third, first]):
+            _, sections = Catalog().render()
+            self.assertEqual(len(sections), 2)
+            self.assertIn("A &amp; B", self.check_html(sections[1][0][1]))
+            _, books = sections[0][0][1].render()
+            self.assertEqual(len(books), 3)
+            self.assertIn("A &lt; B", self.check_html(books[1][0][1]))
+            for row, indices in zip(books[:2], [[0, 3], [2]]):
+                book = row[0][1]
+                _, tests = book.render()
+                self.assertEqual([r[0][1] for r in tests[:-1]], [Screen(i) for i in indices])
+                for i in indices:
+                    self.assertEqual(Screen(i).render()[1][-1][0][1], book)
 
     def test_answers(self):
         for i, quiz in enumerate(QUIZZES):
@@ -117,6 +135,7 @@ class QuestionsTest(unittest.TestCase):
                         self.assertEqual(review.index, index)
                         self.assertEqual(review.render()[1][-1][0][1], screen)
                     self.assertEqual(rows[-2][0][1], Screen(i))
+                    self.assertEqual(rows[-1][0][1], Catalog(quiz.section, quiz.book))
                     if start < 10:
                         screen = rows[5][-1][1]
 
@@ -128,7 +147,7 @@ class QuestionsTest(unittest.TestCase):
     def test_validation(self):
         data = QUIZZES[0].questions[0].model_dump()
         with self.assertRaises(ValidationError):
-            Quiz(title="Short", questions=[QUIZZES[0].questions[0]])
+            Quiz.model_validate(QUIZZES[0].model_dump() | {"questions": [data]})
         for change in (dict(photo="../file.jpg"), dict(answer=4), dict(options=["X"] * 4), dict(type="other")):
             with self.assertRaises(ValidationError):
                 Question.model_validate(data | change)
@@ -217,13 +236,36 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
         await self.incoming.put({"update_id": self.offset, **event})
         return await asyncio.wait_for(self.outgoing.get(), timeout=5)
 
+    async def open_book(self, uid=42, section="Миксология", book="Жидкий интеллект"):
+        _, sections = await self.interact(uid=uid)
+        section_button = next(row[0] for row in sections if row[0]["text"] == section)
+        _, books = await self.interact(section_button, uid=uid)
+        book_button = next(row[0] for row in books if row[0]["text"] == book)
+        text, menu = await self.interact(book_button, uid=uid)
+        self.assertIn(escape(book), text)
+        self.assertTrue(all(len(row) == 1 for row in menu))
+        titles = [q.title for q in QUIZZES if q.section == section and q.book == book]
+        self.assertEqual(len(menu), len(titles) + 1)
+        for row, title in zip(menu, titles):
+            self.assertIn(title, row[0]["text"])
+        return menu
+
+    async def test_catalog_back(self):
+        self.task = asyncio.create_task(run(self.bot, self.dp))
+        menu = await self.open_book()
+        _, books = await self.interact(menu[-1][0])
+        self.assertEqual(books[0][0]["text"], "Жидкий интеллект")
+        _, sections = await self.interact(books[-1][0])
+        self.assertEqual(sections[0][0]["text"], "Миксология")
+        self.assertIn("устарела", (await self.interact(menu[0][0]))[0])
+
     async def test_polling(self):
         self.task = asyncio.create_task(run(self.bot, self.dp))
-        text, menu = await self.interact()
-        self.assertIn("Жидкий интеллект", text)
-        _, other = await self.interact(uid=84)
-        for i, quiz in enumerate(QUIZZES):
-            text, rows = await self.interact(menu[i][0])
+        other = await self.open_book(uid=84)
+        for quiz in QUIZZES:
+            menu = await self.open_book(section=quiz.section, book=quiz.book)
+            button = next(row[0] for row in menu if row[0]["text"] == f"{quiz.icon}  {quiz.title}")
+            text, rows = await self.interact(button)
             for j, q in enumerate(quiz.questions):
                 self.assertIn(escape(q.text), text)
                 if isinstance(q, TwoStep):
@@ -252,7 +294,8 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(quiz.questions[5].topic, rows[0][0]["text"])
             text, rows = await self.interact(rows[-2][0])
             self.assertIn(escape(quiz.questions[0].text), text)
-            _, menu = await self.interact(rows[-1][0])
+            _, returned = await self.interact(rows[-1][0])
+            self.assertEqual([r[0]["text"] for r in returned], [r[0]["text"] for r in menu])
         self.assertIn("ice.jpg", self.photos)
         self.assertIn("pulp.jpg", self.photos)
         self.assertIn(QUIZZES[0].title, (await self.interact(other[0][0], uid=84))[0])
@@ -261,7 +304,7 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
     async def test_photo_fallback(self):
         self.reject_photo = True
         self.task = asyncio.create_task(run(self.bot, self.dp))
-        _, menu = await self.interact()
+        menu = await self.open_book()
         _, rows = await self.interact(menu[1][0])
         _, rows = await self.interact(rows[0][0])
         text, rows = await self.interact(rows[0][0])
@@ -272,7 +315,7 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
     async def test_comic_fallback(self):
         self.reject_photo = True
         self.task = asyncio.create_task(run(self.bot, self.dp))
-        _, menu = await self.interact()
+        menu = await self.open_book()
         _, rows = await self.interact(menu[1][0])
         for _ in range(2):
             _, rows = await self.interact(rows[0][0])
