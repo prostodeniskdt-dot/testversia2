@@ -66,6 +66,16 @@ class QuestionsTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 Book.model_validate(book.model_dump() | change)
 
+    def test_published_collection(self):
+        self.assertGreaterEqual(len(COLLECTION.books), 120)
+        for n in range(1, 124):
+            keys = find_books(str(n))
+            self.assertEqual(len(keys), 1)
+            book = COLLECTION.books[keys[0]]
+            links = {button.url for row in prepare(BookCard(keys[0]))[1].inline_keyboard for button in row}
+            self.assertIn(book.extra_folders.get(n, book.drive), links)
+        self.assertIn("liquid_intelligence", find_books("1"))
+
     def test_library_pages(self):
         base = COLLECTION.books["liquid_intelligence"]
         items = {str(i): base.model_copy(update={"title": f"Книга {i}", "drive": "https://drive.google.com/file/d/123/view"})
@@ -302,7 +312,7 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
         button = next(row[0] for row in results if row[0]["text"] == "Жидкий интеллект")
         card, rows = await self.interact(button)
         self.assertIn("Дэйв Арнольд", card)
-        self.assertEqual(self.photos[-1], "liquid_intelligence.jpg")
+        self.assertEqual(self.photos[-1], "book-1.jpg")
         self.assertEqual(rows[0][0]["url"], COLLECTION.books["liquid_intelligence"].drive or COLLECTION.folder)
         self.assertEqual(rows[-2][0]["copy_text"]["text"], "https://t.me/quiz_bot?start=book_liquid_intelligence")
         _, menu = await self.interact(rows[1][0])
@@ -321,7 +331,7 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
         self.task = asyncio.create_task(run(self.bot, self.dp))
         text, rows = await self.interact(text="/start book_liquid_intelligence")
         self.assertIn("Жидкий интеллект", text)
-        self.assertEqual(self.photos, ["liquid_intelligence.jpg"])
+        self.assertEqual(self.photos, ["book-1.jpg"])
         self.assertIn("тесты", rows[1][0]["text"])
         text, _ = await self.interact(text="/start book_unknown")
         self.assertIn("Выбери книгу", text)

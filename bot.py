@@ -201,6 +201,9 @@ class BookCard:
         book = COLLECTION.books[self.key]
         label = "📖 Открыть на Google Диске" if book.drive else "📂 Все книги на Google Диске"
         rows = [[InlineKeyboardButton(text=label, url=book.drive or COLLECTION.folder)]]
+        if book.extra_folders:
+            rows = [[InlineKeyboardButton(text=f"📂 Google Диск · № {n}", url=url)]
+                    for n, url in {book.number: book.drive, **book.extra_folders}.items()]
         if any(q.section == book.section and q.book == book.title for q in QUIZZES):
             rows.append([("📝 Пройти тесты по книге", Catalog(book.section, book.title, self))])
         rows.append([("← К списку книг", self.back)])
@@ -392,9 +395,13 @@ def dispatcher():
         command = command.split("@", 1)[0].lower()
         if command == "/start" and arg.startswith("book_"):
             key = arg.removeprefix("book_")
+            if key.isdecimal():
+                key = next(iter(find_books(key)), "")
             screen = BookCard(key) if key in COLLECTION.books else Library()
-        elif command == "/tests":
+        elif command == "/tests" or (command == "/start" and arg == "tests"):
             screen = Catalog()
+        elif command == "/start" and arg == "books":
+            screen = Library()
         elif command == "/books":
             screen = Library(arg.strip()[:100])
         elif not text.startswith("/") and text:
