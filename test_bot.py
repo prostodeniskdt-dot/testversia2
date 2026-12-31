@@ -13,7 +13,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import ValidationError
 
-from bot import Catalog, TwoStep, grade, LETTERS, Quiz, dispatcher, QUIZZES, Question, Screen, prepare, run
+from library import BOOKS_PER_PAGE, COLLECTION, Book, find_books
+from bot import BookCard, Library, Catalog, TwoStep, grade, LETTERS, Quiz, dispatcher, QUIZZES, Question, Screen, prepare, run
 
 
 def quiz_answer(q, wrong=False):
@@ -40,7 +41,7 @@ class QuestionsTest(unittest.TestCase):
         third = first.model_copy(update={"book": "A < B"})
         with patch("bot.QUIZZES", [first, second, third, first]):
             _, sections = Catalog().render()
-            self.assertEqual(len(sections), 2)
+            self.assertEqual(len(sections), 3)
             self.assertIn("A &amp; B", self.check_html(sections[1][0][1]))
             _, books = sections[0][0][1].render()
             self.assertEqual(len(books), 3)
@@ -51,6 +52,36 @@ class QuestionsTest(unittest.TestCase):
                 self.assertEqual([r[0][1] for r in tests[:-1]], [Screen(i) for i in indices])
                 for i in indices:
                     self.assertEqual(Screen(i).render()[1][-1][0][1], book)
+
+    def test_books(self):
+        for key, book in COLLECTION.books.items():
+            caption = self.check_html(BookCard(key))
+            for part in (book.title, book.author, book.about, book.useful, book.limits):
+                self.assertIn(escape(part), caption)
+        for query in ("жидк", "ИНТЕЛЛЕКТ  арнольд", "лед", "Dave", "Liquid intelligence", "Дейв"):
+            self.assertIn("liquid_intelligence", find_books(query))
+        for query in ("<>&", "Ярмарка тщеславия"):
+            self.assertFalse(find_books(query))
+        for change in ({"cover": "../bad.jpg"}, {"drive": "https://drive.google.com.example.org/file/d/x"}):
+            with self.assertRaises(ValidationError):
+                Book.model_validate(book.model_dump() | change)
+
+    def test_library_pages(self):
+        base = COLLECTION.books["liquid_intelligence"]
+        items = {str(i): base.model_copy(update={"title": f"Книга {i}", "drive": "https://drive.google.com/file/d/123/view"})
+                 for i in range(BOOKS_PER_PAGE + 1)}
+        with patch.object(COLLECTION, "books", items):
+            first = Library("книга")
+            text, rows = first.render()
+            self.assertIn("1 из 2", text)
+            second = rows[BOOKS_PER_PAGE][0][1]
+            text, rows = second.render()
+            self.assertIn("2 из 2", text)
+            self.assertEqual(rows[1][0][1], first)
+            card = rows[0][0][1]
+            _, keyboard, actions = prepare(card)
+            self.assertEqual(keyboard.inline_keyboard[0][0].url, items[card.key].drive)
+            self.assertEqual(list(actions.values()), [second])
 
     def test_answers(self):
         for i, quiz in enumerate(QUIZZES):
@@ -224,11 +255,11 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
             await self.outgoing.put((data.get("caption") or data["text"], rows))
         return web.json_response({"ok": True, "result": result})
 
-    async def interact(self, button=None, uid=42):
+    async def interact(self, button=None, uid=42, text="/start"):
         self.offset += 1
         user = {"id": uid, "first_name": "Guest", "is_bot": False}
         if button is None:
-            event = {"message": self.message(uid) | {"from": user, "text": "/start"}}
+            event = {"message": self.message(uid) | {"from": user, "text": text}}
         else:
             event = {"callback_query": {"id": str(self.offset), "from": user,
                      "message": self.messages[uid], "chat_instance": str(uid),
@@ -237,7 +268,9 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
         return await asyncio.wait_for(self.outgoing.get(), timeout=5)
 
     async def open_book(self, uid=42, section="Миксология", book="Жидкий интеллект"):
-        _, sections = await self.interact(uid=uid)
+        _, home = await self.interact(uid=uid)
+        self.assertEqual([row[0]["text"] for row in home], ["📚 Книги", "📝 Тесты"])
+        _, sections = await self.interact(home[1][0], uid=uid)
         section_button = next(row[0] for row in sections if row[0]["text"] == section)
         _, books = await self.interact(section_button, uid=uid)
         book_button = next(row[0] for row in books if row[0]["text"] == book)
@@ -258,6 +291,49 @@ class PollingTest(unittest.IsolatedAsyncioTestCase):
         _, sections = await self.interact(books[-1][0])
         self.assertEqual(sections[0][0]["text"], "Миксология")
         self.assertIn("устарела", (await self.interact(menu[0][0]))[0])
+
+    async def test_library(self):
+        self.task = asyncio.create_task(run(self.bot, self.dp))
+        _, home = await self.interact()
+        _, books = await self.interact(home[0][0])
+        self.assertEqual(books[-2][0]["url"], COLLECTION.folder)
+        text, results = await self.interact(text="Liquid")
+        self.assertIn("Liquid", text)
+        button = next(row[0] for row in results if row[0]["text"] == "Жидкий интеллект")
+        card, rows = await self.interact(button)
+        self.assertIn("Дэйв Арнольд", card)
+        self.assertEqual(self.photos[-1], "liquid_intelligence.jpg")
+        self.assertEqual(rows[0][0]["url"], COLLECTION.books["liquid_intelligence"].drive or COLLECTION.folder)
+        self.assertEqual(rows[-2][0]["copy_text"]["text"], "https://t.me/quiz_bot?start=book_liquid_intelligence")
+        _, menu = await self.interact(rows[1][0])
+        self.assertIn("Лёд и разбавление", menu[0][0]["text"])
+        _, quiz = await self.interact(menu[0][0])
+        _, menu = await self.interact(quiz[-1][0])
+        again, rows = await self.interact(menu[-1][0])
+        self.assertEqual(again, card)
+        back, results = await self.interact(rows[-1][0])
+        self.assertEqual(back, text)
+        _, home = await self.interact(results[-1][0])
+        self.assertIn("Тесты", home[1][0]["text"])
+
+    async def test_book_links_and_fallback(self):
+        self.reject_photo = True
+        self.task = asyncio.create_task(run(self.bot, self.dp))
+        text, rows = await self.interact(text="/start book_liquid_intelligence")
+        self.assertIn("Жидкий интеллект", text)
+        self.assertEqual(self.photos, ["liquid_intelligence.jpg"])
+        self.assertIn("тесты", rows[1][0]["text"])
+        text, _ = await self.interact(text="/start book_unknown")
+        self.assertIn("Выбери книгу", text)
+        text, rows = await self.interact(text="/books <нет & книги>")
+        self.assertIn("совпадений нет", text)
+        self.assertIn("&lt;нет &amp; книги&gt;", text)
+        text, _ = await self.interact(rows[0][0])
+        self.assertIn("Выбери книгу", text)
+        _, rows = await self.interact(text="/tests")
+        self.assertEqual(rows[0][0]["text"], "Миксология")
+        text, _ = await self.interact(rows[-1][0])
+        self.assertIn("Книги и тесты", text)
 
     async def test_polling(self):
         self.task = asyncio.create_task(run(self.bot, self.dp))

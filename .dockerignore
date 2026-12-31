@@ -3,3 +3,5 @@
 !bot.py
 !quizzes.json
 !images/*.jpg
+!books.json
+!library.py
